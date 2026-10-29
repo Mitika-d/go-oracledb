@@ -53,6 +53,7 @@ import (
 
 	"github.com/oracle/go-oracledb/v26/internal/common"
 	driverCommon "github.com/oracle/go-oracledb/v26/internal/driver/common"
+	internallob "github.com/oracle/go-oracledb/v26/internal/lob"
 	"github.com/oracle/go-oracledb/v26/oracle/datatype"
 	oracleErrors "github.com/oracle/go-oracledb/v26/oracle/errors"
 )
@@ -378,17 +379,19 @@ func (c *connection) CheckNamedValue(nv *driver.NamedValue) error {
 	return c.shelf.LocalizeError(checkNamedValue(nv))
 }
 
-// checkNamedValue validates sql.Out destinations and returns shelf-localized
-// Oracle errors for binding problems.
+// checkNamedValue preserves driver-specific bind values and validates sql.Out
+// destinations before database/sql passes them to the statement.
 func checkNamedValue(nv *driver.NamedValue) error {
 	// Keep the named types intact: database/sql's default converter would turn
 	// them into string or []byte, losing the type TTC uses to select the
 	// LONG/LONG RAW OAC and encoder.
 	switch nv.Value.(type) {
-	case datatype.Long, datatype.LongRaw:
+	// Let typed LOB values pass through database/sql unchanged. Statement
+	// binding resolves providers and validates the owning session before encoding.
+	case datatype.Long, datatype.LongRaw,
+		internallob.LOBLocatorBindValue, internallob.LOBLocatorBindValueProvider:
 		return nil
 	}
-
 	// connectionWrapper.Fetch passes an already-decoded driver.Rows to the internal
 	// REF CURSOR statement executor. This is not a REF CURSOR OUT-bind destination.
 	if _, ok := nv.Value.(driver.Rows); ok {
