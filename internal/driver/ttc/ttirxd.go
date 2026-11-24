@@ -88,6 +88,67 @@ type tTIrxd struct {
 type encodedBindValue struct {
 	payload  driverCommon.B1Array
 	metadata bindValueMetadata
+	// postponed marks binds sent after ordinary values, including LONG-family binds.
+	postponed bool
+}
+
+// Standard and extended bind byte limits for postponing values in RXD order.
+const (
+	standardBindPostponeByteLimit driverCommon.UB4 = 4_000
+	extendedBindPostponeByteLimit driverCommon.UB4 = 32_767
+)
+
+// rxdBindPostponeByteLimit returns the 32K threshold when the server advertises
+// support for 32K VARCHAR binds, otherwise the standard 4K threshold.
+func rxdBindPostponeByteLimit(capabilities map[string]driverCommon.Capability) driverCommon.UB4 {
+	if capability, ok := capabilities[kpccapRtbTtc32k]; ok && capability.IsSet {
+		return extendedBindPostponeByteLimit
+	}
+	return standardBindPostponeByteLimit
+}
+
+// shouldPostponeBind reports whether a bind's input payload is sent after
+// ordinary binds. OUT-only binds are never postponed; LONG and LONG RAW input
+// binds are always postponed. Other input binds are postponed only for
+// non-PL/SQL statements when their tTIoac OAC exceeds maxBindByteSize, except
+// VECTOR binds, which retain their original order.
+//
+// Parameters:
+//   - metadata: Normalized bind type and flags, including whether it is OUT-only.
+//   - oac: Bind OAC used to inspect the wire type and maximum length.
+//   - statementKind: Parsed SQL kind used to determine PL/SQL handling.
+//   - maxBindByteSize: Maximum OAC length before an eligible bind is postponed.
+//
+// Returns:
+//   - bool: True if the bind should be sent after ordinary bind values.
+func shouldPostponeBind(
+	metadata bindValueMetadata,
+	oac driverCommon.Marshallable,
+	statementKind sqlKind,
+	maxBindByteSize driverCommon.UB4,
+) bool {
+	// OUT-only binds have no input payload to postpone.
+	if metadata.isOutOnly {
+		return false
+	}
+
+	// Input LONG and LONG RAW binds are sent after ordinary bind values.
+	if isLongBindType(metadata.goType) {
+		return true
+	}
+
+	// Size-based postponement does not apply to PL/SQL binds.
+	if statementKind == plsql {
+		return false
+	}
+
+	descriptor, ok := oac.(*tTIoac)
+	if !ok || descriptor.maxLength <= maxBindByteSize {
+		return false
+	}
+
+	// VECTOR binds are excluded from size-based postponement.
+	return DtyType(descriptor.dataType) != DtyVec
 }
 
 // newTTIrxd instantiates a TTIrxd struct configured to decode plain RXD resultset messages from Oracle's TTC protocol.
@@ -166,13 +227,13 @@ func (rxd *tTIrxd) setBindValues(values []encodedBindValue) {
 
 // orderedBindIndices returns the stable wire order for bind payloads. OACs and
 // the source bind slice remain in placeholder order; TTC RXD sends ordinary
-// values first, followed by LONG/LONG RAW values. The returned
-// indices keep each payload paired with its original metadata and wrapper.
+// values first, followed by postponed character/binary and LONG/LONG RAW values.
+// The returned indices keep each payload paired with its original metadata and wrapper.
 func orderedBindIndices(values []encodedBindValue) []int {
 	indices := make([]int, 0, len(values))
-	for _, longPass := range []bool{false, true} {
-		for i := range values {
-			if isLongBindType(values[i].metadata.goType) != longPass {
+	for _, postponedPass := range []bool{false, true} {
+		for i, value := range values {
+			if value.postponed != postponedPass {
 				continue
 			}
 			indices = append(indices, i)
@@ -184,9 +245,10 @@ func orderedBindIndices(values []encodedBindValue) []int {
 /*
 MarshalTo writes the RXD bind payload for outgoing messages (single row).
 It resolves each encoder from the message's protocol-matched codec factory and
-uses that encoder's transport wrapper for the corresponding payload. LONG
-payloads are deferred until after ordinary values while preserving placeholder
-order within each group; the OAC descriptors remain in placeholder order.
+uses that encoder's transport wrapper for the corresponding payload. Large
+character, binary, and LONG payloads are deferred until after ordinary values
+while preserving placeholder order within each group; OAC descriptors remain
+in placeholder order.
 */
 func (rxd *tTIrxd) MarshalTo(ctx context.Context, engine driverCommon.Marshaller) error {
 	for _, index := range orderedBindIndices(rxd.bindValues) {

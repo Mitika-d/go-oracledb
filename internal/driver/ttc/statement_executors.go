@@ -539,6 +539,8 @@ func (e *statementProcessor) createMessages(query *qualifiedSQLStatement, args [
 		rows     [][]driverCommon.B1Array
 		oacs     []driverCommon.Marshallable
 	)
+	// The negotiated threshold is shared by every bind in this message batch.
+	maxBindByteSize := rxdBindPostponeByteLimit(e.shelf.GetCapabilities())
 	if len(args) > 0 {
 		var err error
 		metadata = extractBindMetadata(args)
@@ -577,7 +579,15 @@ func (e *statementProcessor) createMessages(query *qualifiedSQLStatement, args [
 		}
 		bindValues := make([]encodedBindValue, len(row))
 		for i, payload := range row {
-			bindValues[i] = encodedBindValue{payload: payload, metadata: metadata[i]}
+			postponed := shouldPostponeBind(metadata[i], oacs[i], query.kind, maxBindByteSize)
+			if postponed {
+				if oac, ok := oacs[i].(*tTIoac); ok {
+					common.Odl.Debug("Deferring oversized bind in TTC RXD", "position", i+1,
+						"requestedType", oac.requestedtype, "wireType", oac.dataType,
+						"oacMaxLength", oac.maxLength, "threshold", maxBindByteSize)
+				}
+			}
+			bindValues[i] = encodedBindValue{payload: payload, metadata: metadata[i], postponed: postponed}
 		}
 		bindMessage.(*tTIrxd).setBindValues(bindValues)
 		messages = append(messages, bindMessage)
