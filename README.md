@@ -22,6 +22,7 @@ Oracle Database Driver for Go is a native Go driver for Go's [database/sql](http
   - Transactions: standard and [sessionless](documentation/sessionless_transactions.md)
   - Inband notifications
   - Oracle `LONG` and `LONG RAW` support with materialized Go values
+  - Typed locator-backed BLOB, CLOB, and NCLOB values via `oracle/datatype/lob`
 
 ## Installation
 Run:
@@ -237,6 +238,10 @@ Errors are returned as `oracle.SQLError` which implements Go's `Error` interface
 
 ## Data-type support
 
+For locator-backed LOB reads and writes, use the typed API documented in
+[`documentation/lob.md`](documentation/lob.md). A typed locator must be used
+while its dedicated `*sql.Conn` remains open.
+
 ### Character and Text Types
 
 | Oracle Type  | Driver returns       |
@@ -245,10 +250,10 @@ Errors are returned as `oracle.SQLError` which implements Go's `Error` interface
 | `NCHAR`      | `string`             |
 | `VARCHAR2`   | `string`             |
 | `NVARCHAR2`  | `string`             |
-| `CLOB`       | `string`             |
-| `NCLOB`      | `string`             |
-
----
+| `LONG`       | `string` or `[]byte` |
+| `CLOB`       | `lob.Text` for materialized UTF-8 text; optional `lob.Clob` locator scan |
+| `NCLOB`      | `lob.Text` for materialized UTF-8 text; optional `lob.NClob` locator scan |
+| `XMLTYPE`    | `string`             |
 
 ### Numeric Types
 
@@ -285,7 +290,9 @@ Errors are returned as `oracle.SQLError` which implements Go's `Error` interface
 | Oracle Type | Driver returns |
 |-------------|----------------|
 | `RAW`       | `[]byte`       |
-| `BLOB`      | `[]byte`       |
+| `LONG RAW`  | `[]byte`       |
+| `BLOB`      | `lob.Bytes` for materialized bytes; optional `lob.Blob` locator scan |
+| `BFILE`     | `[]byte`       |
 
 ### LONG and LONG RAW Types
 
