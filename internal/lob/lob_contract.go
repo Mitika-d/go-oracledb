@@ -43,6 +43,18 @@ package lob
 
 import (
 	"context"
+	"io"
+)
+
+const (
+	// DefaultBlobLobChunkBytes is the bounded request size for BLOB reads and
+	// ordinary BLOB write operations.
+	DefaultBlobLobChunkBytes = 32 * 1024
+	// DefaultCharacterLobChunkUnits is the bounded request size for CLOB and
+	// NCLOB reads and writes, measured in Oracle UTF-16 logical units.
+	DefaultCharacterLobChunkUnits = 32 * 1024
+	// LOBOpenReadWrite is the private protocol mode used by typed LOB Open.
+	LOBOpenReadWrite = 2
 )
 
 // Kind identifies an Oracle LOB family without exposing TTC datatype numbers.
@@ -85,6 +97,17 @@ func (kind Kind) String() string {
 //   - bool: true for BLOB, CLOB, or NCLOB.
 func ValidKind(kind Kind) bool { return kind == BLOB || kind == CLOB || kind == NCLOB }
 
+// LOBSource is the private, transport-neutral source behind typed datatype
+// scanners. Read and WriteTo expose BLOB bytes or UTF-8 CLOB/NCLOB text.
+type LOBSource interface {
+	Read([]byte) (int, error)
+	WriteTo(io.Writer) (int64, error)
+	Close() error
+	Size() (int64, error)
+	ChunkSize() (int64, error)
+	Kind() Kind
+}
+
 // LOBSession provides operations for typed LOB values during one connection
 // lease, the time a connection is borrowed from the database/sql pool.
 // Implementations reject operations after the lease ends. Callers must
@@ -117,7 +140,8 @@ type LOBSession interface {
 	//   - amount: maximum logical units in the initial read request.
 	//
 	// Returns:
-	//   - []byte: BLOB bytes or UTF-8 encoded CLOB/NCLOB text.
+	//   - []byte: BLOB bytes or UTF-8 encoded CLOB/NCLOB text. The returned
+	//     buffer belongs to the caller and remains valid across later reads.
 	//   - uint64: logical units consumed from offset.
 	//   - error: read or lease error.
 	LobRead(ctx context.Context, kind Kind, locatorBytes []byte, offset, amount uint64) ([]byte, uint64, error)
@@ -257,4 +281,43 @@ type LOBSessionProvider interface {
 	//   - LOBSession: session for the current lease, or nil on failure.
 	//   - error: LobValueInvalidated when the physical session is unusable.
 	NewLOBSession() (LOBSession, error)
+}
+
+// LOBHandleProvider is an alias retained for the public typed-handle path.
+type LOBHandleProvider = LOBSessionProvider
+
+// PersistentLOBAdoption is the private locator capability transferred from a
+// query row to a public typed LOB value. The locator belongs to Session's
+// physical connection and must not be used with another connection.
+type PersistentLOBAdoption struct {
+	Session LOBSession
+	Locator []byte
+	Length  uint64
+	// Prefix contains prefetched bytes in the public representation. It may share
+	// row storage and must be treated as read-only.
+	Prefix []byte
+	// Offset is the one-based Oracle position immediately after Prefix.
+	Offset uint64
+}
+
+// PersistentLocatorAdopter transfers a persistent query locator out of Rows
+// ownership. Implementations reject temporary and abstract locators.
+type PersistentLocatorAdopter interface {
+	AdoptPersistentLocator(Kind) (PersistentLOBAdoption, error)
+}
+
+// LOBLocatorBindValue carries a locator-backed LOB value into the driver bind
+// pipeline. SessionKey restricts the locator to the physical session that owns it.
+type LOBLocatorBindValue struct {
+	SessionKey any
+	Kind       Kind
+	Locator    []byte
+}
+
+// LOBLocatorBindValueProvider lets public typed LOB values provide their
+// connection-scoped locator to database/sql binding without materializing data.
+type LOBLocatorBindValueProvider interface {
+	// DriverLOBLocatorBindValue returns a fresh snapshot of the locator bytes.
+	// The bind pipeline owns that slice and may modify it during preparation.
+	DriverLOBLocatorBindValue() (LOBLocatorBindValue, error)
 }

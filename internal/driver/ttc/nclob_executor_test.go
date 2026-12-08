@@ -121,14 +121,12 @@ func TestClobExecutor_WriteNCLOB(t *testing.T) {
 	}
 
 	lobExec := newClobExecutorWithShelf(shelf, newTestSessionContext())
-	inputRunes := []rune(nclobExpectedString)
-
-	written, err := lobExec.write(ctx, newLocator(locator, driverCommon.UB8(1)), true, inputRunes, len(inputRunes))
+	written, err := lobExec.write(ctx, newLocator(locator, driverCommon.UB8(1)), true, []byte(nclobExpectedString))
 	if err != nil {
 		t.Fatalf("Write failed: %v", err)
 	}
 
-	expectedCodeUnits := len(utf16.Encode(inputRunes))
+	expectedCodeUnits := len(utf16.Encode([]rune(nclobExpectedString)))
 	if written != driverCommon.UB8(expectedCodeUnits) {
 		t.Fatalf("unexpected written amount: got %d want %d", written, expectedCodeUnits)
 	}
