@@ -55,6 +55,7 @@ import (
 
 	"github.com/oracle/go-oracledb/v26/internal/common"
 	driverCommon "github.com/oracle/go-oracledb/v26/internal/driver/common"
+	internallob "github.com/oracle/go-oracledb/v26/internal/lob"
 	"github.com/oracle/go-oracledb/v26/oracle/datatype"
 	oracleErrors "github.com/oracle/go-oracledb/v26/oracle/errors"
 )
@@ -195,7 +196,11 @@ func (c *connection) QueryContext(ctx context.Context, query string, args []driv
 	if err != nil {
 		return nil, c.shelf.LocalizeError(err)
 	}
+	statementTransferred := false
 	defer func() {
+		if statementTransferred {
+			return
+		}
 		err := stmt.Close()
 		if err != nil {
 			common.Odl.Warn("Connection.ExecContext: failed to close statement", "error", err)
@@ -204,6 +209,28 @@ func (c *connection) QueryContext(ctx context.Context, query string, args []driv
 	result, err := stmt.QueryContext(ctx, args)
 	if err != nil {
 		return nil, c.shelf.LocalizeError(err)
+	}
+	// Direct-query Rows own their temporary Statement until Rows.Close so the
+	// cursor and locator-backed values share one lifetime.
+	switch rows := result.(type) {
+	case *ttcRows:
+		if !rows.takeStatementOwnership(stmt) {
+			return nil, c.shelf.LocalizeError(common.NewOracleError(
+				oracleErrors.StatementExecutionFailed,
+				errors.New("query Rows closed before Statement ownership transfer"),
+				"query",
+			))
+		}
+		statementTransferred = true
+	case *ttcRowsRefCursorImplicitFetch:
+		if !rows.takeStatementOwnership(stmt) {
+			return nil, c.shelf.LocalizeError(common.NewOracleError(
+				oracleErrors.StatementExecutionFailed,
+				errors.New("implicit Rows closed before Statement ownership transfer"),
+				"query",
+			))
+		}
+		statementTransferred = true
 	}
 	return result, nil
 }
@@ -432,7 +459,8 @@ func (c *connection) markInvalid() {
 	invalidateAndDiscardLobSession(c.shelf)
 }
 
-// CheckNamedValue handles binds that need driver-specific conversion.
+// CheckNamedValue handles native binds and preserves typed LOB locators before
+// database/sql default value conversion.
 func (c *connection) CheckNamedValue(nv *driver.NamedValue) error {
 	return c.shelf.LocalizeError(checkNamedValue(nv))
 }
@@ -447,7 +475,11 @@ func checkNamedValue(nv *driver.NamedValue) error {
 	// native bind types here instead of giving each type its own checker.
 	switch nv.Value.(type) {
 	case datatype.VectorFloat64, datatype.VectorFloat32,
-		datatype.VectorInt8, datatype.VectorBinary, datatype.Long, datatype.LongRaw, driver.Rows:
+		datatype.VectorInt8, datatype.VectorBinary, datatype.Long, datatype.LongRaw,
+		internallob.LOBLocatorBindValueProvider,
+		// connectionWrapper.Fetch passes an already-decoded driver.Rows to the internal
+		// REF CURSOR statement executor. This is not a REF CURSOR OUT-bind destination.
+		driver.Rows:
 		return nil
 	}
 	if out, ok := nv.Value.(sql.Out); ok {
