@@ -40,7 +40,8 @@ package ttc
 
 import (
 	"context"
-	"unicode/utf8"
+	"database/sql/driver"
+	"reflect"
 
 	"github.com/oracle/go-oracledb/v26/internal/common"
 	driverCommon "github.com/oracle/go-oracledb/v26/internal/driver/common"
@@ -133,7 +134,7 @@ func (m *lobManager) createTemporary(ctx context.Context, kind internallob.Kind)
 	if err != nil {
 		return nil, err
 	}
-	return append(driverCommon.B1Array(nil), bytes...), nil
+	return bytes, nil
 }
 
 // read dispatches a bounded locator read and returns data with the Oracle
@@ -190,11 +191,7 @@ func (m *lobManager) write(ctx context.Context, kind internallob.Kind, loc *loca
 	if kind == internallob.BLOB {
 		return m.getBlobExecutor().write(ctx, loc, data)
 	}
-	if !utf8.Valid(data) {
-		return 0, common.NewOracleError(oracleErrors.InvalidLOBBuffer, nil, "write", kind, "invalid UTF-8")
-	}
-	runes := []rune(string(data))
-	return m.getClobExecutor().write(ctx, loc, kind == internallob.NCLOB, runes, len(runes))
+	return m.getClobExecutor().write(ctx, loc, kind == internallob.NCLOB, data)
 }
 
 // decodeTextPrefix converts an inline CLOB or NCLOB payload to UTF-8 without a TTC
@@ -218,6 +215,11 @@ func (m *lobManager) decodeTextPrefix(kind internallob.Kind, loc *locator, paylo
 	}
 	data, logical, carry, err := m.getClobExecutor().decodeReadPayload(loc, kind == internallob.NCLOB, payload, 0, allowTrailingHighSurrogate)
 	return data, logical, carry, err
+}
+
+// decodePrefix is the streamed-row API name for decodeTextPrefix.
+func (m *lobManager) decodePrefix(kind internallob.Kind, loc *locator, payload []byte, allowTrailingHighSurrogate bool) ([]byte, driverCommon.UB8, uint16, error) {
+	return m.decodeTextPrefix(kind, loc, payload, allowTrailingHighSurrogate)
 }
 
 // length returns the server logical length for loc in the units of kind.
@@ -353,6 +355,34 @@ func (m *lobManager) queueFree(loc *locator) error {
 	return m.shelf.lobState.lobReferenceRegistry.QueueFree(loc)
 }
 
+// retainLobReference records one local owner after creation or locator transfer.
+func (m *lobManager) retainLobReference(loc *locator) (*lobReference, error) {
+	return m.shelf.lobState.lobReferenceRegistry.Retain(loc)
+}
+
+// releaseLobReference releases one owner through the registry for this session.
+func (m *lobManager) releaseLobReference(reference *lobReference) error {
+	registry := m.shelf.lobState.lobReferenceRegistry
+	if reference == nil || reference.registry != registry {
+		return common.NewOracleError(oracleErrors.InvalidLOBBuffer, nil, "LOB reference session mismatch")
+	}
+	return reference.Release()
+}
+
+// freeLobReference queues a standalone locator without issuing a TTC request.
+func (m *lobManager) freeLobReference(loc *locator) error {
+	reference, err := m.retainLobReference(loc)
+	if err != nil {
+		return err
+	}
+	return m.releaseLobReference(reference)
+}
+
+// abandonSession invalidates this manager's physical session after an unsafe RPC.
+func (m *lobManager) abandonSession() {
+	abandonLobSession(m.shelf)
+}
+
 // abandonLobSession discards session-local LOB state and posts a stale-stream
 // event after an exchange whose terminal response may not have been consumed.
 //
@@ -386,4 +416,58 @@ func validateTTCLobKind(kind internallob.Kind) error {
 		return common.NewOracleError(oracleErrors.UnsupportedLobOperation, nil, "LOB kind")
 	}
 	return nil
+}
+
+// validateTTCLobLocator rejects a missing locator before TTC dispatch.
+func validateTTCLobLocator(loc *locator) error {
+	if loc == nil {
+		return common.NewOracleError(oracleErrors.InvalidLOBBuffer, nil, "LOB locator")
+	}
+	return nil
+}
+
+// validateTTCLobKindAndLocator checks the two inputs shared by locator RPCs
+// before selecting a type-specific executor.
+func validateTTCLobKindAndLocator(kind internallob.Kind, loc *locator) error {
+	if err := validateTTCLobKind(kind); err != nil {
+		return err
+	}
+	return validateTTCLobLocator(loc)
+}
+
+// bindLOBLocatorValue converts a locator into TTC bind metadata.
+// The locator must belong to this physical session; the caller retains its
+// lifetime after statement execution. ownsLocator permits reuse of the bytes.
+func (m *lobManager) bindLOBLocatorValue(value internallob.LOBLocatorBindValue, ownsLocator bool) (driver.Value, error) {
+	if value.SessionKey == nil || !reflect.TypeOf(value.SessionKey).Comparable() ||
+		value.SessionKey != m.shelf || len(value.Locator) == 0 || !internallob.ValidKind(value.Kind) {
+		return nil, common.NewOracleError(oracleErrors.InvalidLobSource, nil, "LOB locator connection or metadata")
+	}
+	locator := driverCommon.B1Array(value.Locator)
+	if !ownsLocator {
+		locator = append(driverCommon.B1Array(nil), locator...)
+	}
+	switch value.Kind {
+	case internallob.BLOB:
+		return blobLocatorBind{locator: locator}, nil
+	case internallob.CLOB:
+		if len(locator) <= koll3FlagOffset {
+			return nil, common.NewOracleError(oracleErrors.InvalidLobSource, nil, "CLOB locator")
+		}
+		// CLOB locators use the varying-width flag expected by the server.
+		locator[koll3FlagOffset] |= kolblVaryingWidthFlag
+		return clobLocatorBind{
+			locator:     locator,
+			charsetForm: driverCommon.UB1(FormChar),
+			charsetID:   m.sessionCtx.DriverCharacterSet(),
+		}, nil
+	case internallob.NCLOB:
+		return clobLocatorBind{
+			locator:     locator,
+			charsetForm: driverCommon.UB1(FormNChar),
+			charsetID:   m.sessionCtx.SessionNCharCharacterSet(),
+		}, nil
+	default:
+		return nil, common.NewOracleError(oracleErrors.InvalidLobSource, nil, "LOB locator kind")
+	}
 }
