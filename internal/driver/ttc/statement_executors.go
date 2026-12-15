@@ -190,6 +190,7 @@ func (e *statementExecutorSelect) newQueryRunState() *queryRunState {
 	}
 	rows := newTTCRows(e.resultMetadata.columns)
 	rows.SetShelf(e.shelf)
+	rows.setSessionContext(e.sessCtx)
 	return &queryRunState{rows: rows}
 }
 
@@ -854,8 +855,11 @@ func (e *statementProcessor) needToSendOACs(currentOacs []driverCommon.Marshalla
 		return true
 	}
 	for position := 0; position < len(currentOacs); position++ {
-		if e.previousOacs[position].(*tTIoac).dataType != currentOacs[position].(*tTIoac).dataType ||
-			e.previousOacs[position].(*tTIoac).maxLength < currentOacs[position].(*tTIoac).maxLength {
+		previous := e.previousOacs[position].(*tTIoac)
+		current := currentOacs[position].(*tTIoac)
+		if previous.dataType != current.dataType || previous.maxLength < current.maxLength ||
+			(current.dataType == driverCommon.UB1(DtyClob) &&
+				(previous.characterSetForm != current.characterSetForm || previous.characterSetID != current.characterSetID)) {
 			return true
 		}
 	}
@@ -886,12 +890,12 @@ func (e *statementProcessor) getMaxLengthForOac(position int, currLength int) dr
 // queryRunState, registers callbacks that capture that state, and returns the
 // completed state so QueryContext can inspect or return its rows. Fatal errors
 // return a nil state; NoDataFound retains state because it marks end-of-fetch.
-func (e *statementExecutorSelect) runQuery(ctx context.Context, messages []driverCommon.Message[driverCommon.MessageType]) (*queryRunState, driverCommon.SB4, error) {
+func (e *statementExecutorSelect) runQuery(ctx context.Context, messages []driverCommon.Message[driverCommon.MessageType]) (_ *queryRunState, _ driverCommon.SB4, err error) {
 	message := messages[0]
 	bindMessages := messages[1:]
 	common.Odl.Fine("runQuery: start", "msgCode", message.GetMsgCode())
-	var err error
 	stmr := e.shelf.GetMessageStreamer().(MessageStreamerInterface)
+	defer func() { finishLOBLocatorBindExecution(e.shelf, bindMessages, err) }()
 
 	if err = stmr.Push(ctx, message); err != nil {
 		// map push failure -> OGD-00053 RunQueryError("push")
@@ -1110,13 +1114,14 @@ Returns:
     implicit REF CURSOR result sets.
   - error: non-nil if sending, receiving, or processing the execution fails.
 */
-func (e *statementExecutorExec) runExec(ctx context.Context, messages []driverCommon.Message[driverCommon.MessageType]) (*runExecResult, error) {
+func (e *statementExecutorExec) runExec(ctx context.Context, messages []driverCommon.Message[driverCommon.MessageType]) (_ *runExecResult, err error) {
 	message := messages[0]
 	bindMessages := messages[1:]
 	var rowsAffected int64
 	execResult := &runExecResult{}
 	common.Odl.Fine("runExec: start", "msgCode", message.GetMsgCode())
 	stmr := e.shelf.GetMessageStreamer().(MessageStreamerInterface)
+	defer func() { finishLOBLocatorBindExecution(e.shelf, bindMessages, err) }()
 
 	if err := stmr.Push(ctx, message); err != nil {
 		common.Odl.Error("runExec: Push failed", "error", err, "stage", "push", "msgCode", message.GetMsgCode())
@@ -1217,6 +1222,7 @@ func (e *statementExecutorSelect) handleDCB(state *queryRunState, msg driverComm
 	rows := newTTCRows(columns)
 	rows.SetShelf(e.shelf)
 	state.rows = rows
+	state.rows.setSessionContext(e.sessCtx)
 	return nil
 }
 

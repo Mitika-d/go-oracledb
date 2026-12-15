@@ -77,7 +77,7 @@ func TestLobManager_RejectsUnsupportedKind(t *testing.T) {
 	manager := newLobManager(newShelf[common.MessageType](), newTestSessionContext())
 	ctx := context.Background()
 	unsupported := internallob.Kind(99)
-	loc := newTestLobReferenceLocator(74)
+	loc := newTestLobReferenceLocator(73)
 	cases := []struct {
 		name string
 		call func() error
@@ -317,13 +317,30 @@ func TestLobManager_DispatchesAllLOBOperations(t *testing.T) {
 }
 
 // TestLobManager_HandlesSessionAbandonmentAndReferenceErrors verifies
-// errors from queuing a free and session invalidation on abandonment.
+// reference ownership, free queuing, and session invalidation on abandonment.
 func TestLobManager_HandlesSessionAbandonmentAndReferenceErrors(t *testing.T) {
 	t.Parallel()
 	firstShelf := newShelf[common.MessageType]()
 	firstManager := newLobManager(firstShelf, newTestSessionContext())
 	shortLocator := newLocator(common.B1Array{0}, 1)
 	requireErrorCode(t, firstManager.queueFree(shortLocator), oracleErrors.InvalidLOBBuffer)
+	managedAbandonmentShelf := newShelf[common.MessageType]()
+	managedAbandonment := newLobManager(managedAbandonmentShelf, newTestSessionContext())
+	managedAbandonment.abandonSession()
+	if !managedAbandonmentShelf.lobState.isInvalid() {
+		t.Fatal("manager abandonment callback did not invalidate its LOB session")
+	}
+	secondManager := newLobManager(newShelf[common.MessageType](), newTestSessionContext())
+	reference, err := secondManager.retainLobReference(newTestLobReferenceLocator(72))
+	if err != nil {
+		t.Fatalf("retain second-session reference: %v", err)
+	}
+	if err := firstManager.releaseLobReference(reference); err == nil {
+		t.Fatal("cross-session reference release succeeded")
+	}
+	if err := secondManager.releaseLobReference(reference); err != nil {
+		t.Fatalf("release owning-session reference: %v", err)
+	}
 	if err := firstManager.queueFree(newTestLobReferenceLocator(73)); err != nil {
 		t.Fatalf("free standalone locator: %v", err)
 	}
