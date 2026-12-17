@@ -42,11 +42,6 @@ package ttc
 // follows the lifecycle of a locator: binary layout, flag semantics, high-level modes,
 // character-set hints, and finally temporary LOB handling constants.
 
-// DefaultCharacterLobChunkChars is the bounded text chunk capacity used by
-// CLOB/NCLOB reads and streamed character binds. Locator amounts for character
-// LOBs remain measured in UTF-16 code units.
-const DefaultCharacterLobChunkChars = 32 * 1024
-
 // -----------------------------------------------------------------------------
 // Locator layout and structural limits
 // -----------------------------------------------------------------------------
@@ -57,6 +52,10 @@ const (
 	kolbLocatorLengthHeaderBytes = 2
 	// kolbVersionOffset is the byte offset of the locator version (KOLBLVSNB).
 	kolbVersionOffset = 2
+	// kolbLobIDOffset is the byte offset where a locator's stable LOB identity begins.
+	kolbLobIDOffset = 10
+	// kolbLobIDLength is the number of bytes in that stable identity.
+	kolbLobIDLength = 10
 	// Offset of the flags in the locator (KOLL* values mirror koll.h definitions).
 	koll1FlagOffset = 0x04
 	koll2FlagOffset = koll1FlagOffset + 1

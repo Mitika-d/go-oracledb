@@ -73,6 +73,9 @@ type ttiShelf[T any] struct {
 	_serverTimeZoneDurationSet bool
 	_eventService              *eventService
 	_validatorRegistry         internalCommon.Registry[stateValidator]
+	// lobState contains session-scoped LOB resources. Its lifetime is exactly
+	// that of the physical Oracle session.
+	lobState *lobSession
 }
 
 // newShelf creates a new TTC shelf wrapping a fresh common.Shelf[T].
@@ -82,6 +85,7 @@ func newShelf[T any]() *ttiShelf[T] {
 	base := common.NewShelf[T]()
 	return &ttiShelf[T]{
 		Shelf:              base,
+		lobState:           &lobSession{},
 		codecFactory:       nil,
 		_refCursors:        make(map[*ttcRowsRefCursor]struct{}),
 		_eventService:      newEventService(),
