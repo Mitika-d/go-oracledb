@@ -882,6 +882,16 @@ func init() {
 	if err := EncoderRegistry.Register(encoderKey{goType: reflect.TypeOf([]byte(nil))}, MinTTCProtocolVersion, newCLRBindEncoder(converters.EncodeBinary)); err != nil {
 		common.Odl.Warn("Failed to register []byte encoder", "error", err)
 	}
+	for _, lobType := range []reflect.Type{
+		reflect.TypeFor[blobLocatorBind](),
+		reflect.TypeFor[clobLocatorBind](),
+		reflect.TypeFor[nclobLocatorBind](),
+	} {
+		if err := EncoderRegistry.Register(encoderKey{goType: lobType}, MinTTCProtocolVersion,
+			newLOBBindEncoder(encodeLOBLocatorBind)); err != nil {
+			common.Odl.Warn("Failed to register LOB locator encoder", "goType", lobType, "error", err)
+		}
+	}
 
 	if err := EncoderRegistry.Register(encoderKey{goType: reflect.TypeOf(nil)}, MinTTCProtocolVersion, newCLRBindEncoder(converters.EncodeNull)); err != nil {
 		common.Odl.Warn("Failed to register nil encoder", "error", err)
@@ -1132,6 +1142,25 @@ func init() {
 	}
 	if err := BindOacRegistry.Register(reflect.TypeFor[datatype.LongRaw](), MinTTCProtocolVersion, bindOacType{bindOacFunc: newTTIOacLongRaw, maxLength: converters.MaxLongValueLength}); err != nil {
 		common.Odl.Warn("Failed to register LONG RAW bind OAC", "error", err)
+	}
+	// Each private locator bind type selects its own LOB descriptor.
+	if err := BindOacRegistry.Register(reflect.TypeOf(blobLocatorBind{}), MinTTCProtocolVersion, bindOacType{
+		bindOacFunc: func(driverCommon.UB4) driverCommon.Marshallable { return newTTIOacBlobBind() },
+		maxLength:   max_lob_length,
+	}); err != nil {
+		common.Odl.Warn("Failed to register BLOB locator bind OAC", "error", err)
+	}
+	if err := BindOacRegistry.Register(reflect.TypeOf(clobLocatorBind{}), MinTTCProtocolVersion, bindOacType{
+		bindOacFunc: func(driverCommon.UB4) driverCommon.Marshallable { return newTTIOacClobBind() },
+		maxLength:   max_lob_length,
+	}); err != nil {
+		common.Odl.Warn("Failed to register CLOB locator bind OAC", "error", err)
+	}
+	if err := BindOacRegistry.Register(reflect.TypeFor[nclobLocatorBind](), MinTTCProtocolVersion, bindOacType{
+		bindOacFunc: func(driverCommon.UB4) driverCommon.Marshallable { return newTTIOacNClobBind() },
+		maxLength:   max_lob_length,
+	}); err != nil {
+		common.Odl.Warn("Failed to register NCLOB locator bind OAC", "error", err)
 	}
 
 	if err := BindOacRegistry.Register(reflect.TypeOf(nil), MinTTCProtocolVersion, bindOacType{bindOacFunc: func(driverCommon.UB4) driverCommon.Marshallable { return newTTIOacNull() }, maxLength: converters.MaxNullLength}); err != nil {
